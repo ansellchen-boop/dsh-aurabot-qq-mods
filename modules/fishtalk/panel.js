@@ -143,6 +143,12 @@ const CSS = `
 .ftx-field{background:var(--card);border:1px solid var(--rule);border-radius:10px;padding:6px 10px;outline:none}
 .ftx-crumb{color:var(--sub);font-size:12.5px;margin-bottom:10px}
 
+.ftx-help{border-top:1px solid var(--rule);background:var(--panel);padding:9px 18px 10px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px 24px;color:var(--sub);font-size:12.5px;line-height:1.55}
+.ftx-help b{color:var(--ink);font-weight:600;font-size:12px}
+.ftx-help ul{margin:3px 0 0;padding-left:16px}
+.ftx-help li{margin:1px 0}
+.ftx-help li b{font-weight:600;color:var(--ink)}
+
 @media (max-width:1200px){
   .ftx-shell{grid-template-columns:220px minmax(0,1fr)}
   .ftx-grid{grid-template-columns:1fr}
@@ -152,6 +158,7 @@ const CSS = `
   .ftx-shell{grid-template-columns:1fr}
   .ftx-aside{border-right:0;border-bottom:1px solid var(--rule);max-height:230px}
   .ftx-choices{grid-template-columns:repeat(2,1fr)}
+  .ftx-help{grid-template-columns:1fr;max-height:170px;overflow:auto}
 }
 `
 
@@ -205,7 +212,12 @@ return function Panel({ toast }) {
   const [undone, setUndone] = useState([])
   const [rules, setRules] = useState(null)
   const [autofish, setAutofish] = useState(null)
+  const [guard, setGuard] = useState(null)
   const [packInfo, setPackInfo] = useState(null)
+  const [books, setBooks] = useState(null)
+  const [bookText, setBookText] = useState('')
+  const [bookLoadedKey, setBookLoadedKey] = useState(null)
+  const [bookConfirmDel, setBookConfirmDel] = useState(false)
   const [feed, setFeed] = useState('')
   const [feedScene, setFeedScene] = useState('')
   const [feedNewName, setFeedNewName] = useState('')
@@ -320,11 +332,63 @@ return function Panel({ toast }) {
     }
   }
 
+  const loadBook = async () => {
+    try {
+      const r = await call('/playbooks')
+      setBooks(r.books || [])
+      setBookText((r.book && r.book.text) || '')
+      setBookLoadedKey((r.book && r.book.key) || '全部')
+      setBookConfirmDel(false)
+    } catch (e) {
+      toast('读打法失败：' + e.message)
+    }
+  }
+
+  const saveBook = async () => {
+    if (!bookText.trim()) {
+      toast('先写点打法，至少 30 个字')
+      return
+    }
+    setBusy('book')
+    try {
+      const r = await call('/playbooks', { text: bookText })
+      toast(r.message || (r.ok ? '打法已存' : '存失败'))
+      if (r.ok) {
+        if (r.long) toast('这页超过 1000 字了（引的原文不算）；能压就压一点，pack 会短一些。')
+        await loadBook()
+      }
+    } catch (e) {
+      toast('存打法失败：' + e.message)
+    }
+    setBusy('')
+  }
+
+  const delBook = async () => {
+    setBusy('bookdel')
+    try {
+      const r = await call('/playbooks', { op: 'delete' })
+      toast(r.message || (r.ok ? '打法已删' : '删失败'))
+      if (r.ok) {
+        setBookText('')
+        setBookConfirmDel(false)
+        await loadBook()
+      }
+    } catch (e) {
+      toast('删打法失败：' + e.message)
+    }
+    setBusy('')
+  }
+
   const loadBlack = async () => {
     try {
-      const [r1, r2] = await Promise.all([call('/blacklist'), call('/items?filter=autofish&limit=200')])
+      const [r1, r2, r3] = await Promise.all([
+        call('/blacklist'),
+        call('/items?filter=autofish&limit=200'),
+        call('/guard?limit=30'),
+      ])
       setRules(r1.rules || [])
       setAutofish(r2.items || [])
+      setGuard(r3)
     } catch (e) {
       toast('读黑名单失败：' + e.message)
     }
@@ -334,6 +398,10 @@ return function Panel({ toast }) {
     if (tab === 'pack') loadPack()
     if (tab === 'black' && !rules) loadBlack()
   }, [tab, pack])
+
+  useEffect(() => {
+    if (tab === 'pack') loadBook()
+  }, [tab])
 
   const sendFeed = async () => {
     if (!feed.trim()) {
@@ -765,6 +833,53 @@ return function Panel({ toast }) {
                   ),
                 ),
               ),
+              h(
+                'div',
+                { className: 'ftx-box' },
+                h('h4', null, '打法（自己写的一页，普通蒸馏不冲；深度蒸馏覆盖前会备份）'),
+                h(
+                  'div',
+                  { className: 'ftx-muted', style: { marginBottom: 7 } },
+                  '不分场合，只有一页总的。存完每轮注入就带上。至少 30 个字，覆盖前旧版进备份。',
+                ),
+                books
+                  ? (books.find((b) => b.key === '全部') || books.length)
+                    ? h(
+                        'div',
+                        { className: 'ftx-muted', style: { marginBottom: 7 } },
+                        '已存：' + books.filter((b) => b.key === '全部').map((b) => `总的打法（${b.made || '未知时间'}，${b.chars} 字）`).join('、'),
+                      )
+                    : h('div', { className: 'ftx-muted', style: { marginBottom: 7 } }, '还没有打法。下面写一页，点保存。')
+                  : h('div', { className: 'ftx-muted', style: { marginBottom: 7 } }, '读取中……'),
+                h('textarea', {
+                  placeholder: '写一页打法：接话方式、包袱怎么搭、态度、干货怎么塞……',
+                  value: bookText,
+                  onChange: (e) => setBookText(e.target.value),
+                }),
+                h(
+                  'div',
+                  { style: { display: 'flex', gap: 9, marginTop: 9, alignItems: 'center', flexWrap: 'wrap' } },
+                  h('button', { className: 'ftx-btn primary', onClick: saveBook, disabled: busy === 'book' }, busy === 'book' ? '存着……' : '保存打法'),
+                  bookLoadedKey && (books || []).some((b) => b.key === bookLoadedKey)
+                    ? bookConfirmDel
+                      ? h(
+                          'span',
+                          null,
+                          h('span', { style: { color: 'var(--ab-err,#cf222e)' } }, `删掉「${bookLoadedKey}」这页打法？`),
+                          ' ',
+                          h('button', { className: 'ftx-btn', onClick: () => setBookConfirmDel(false) }, '算了'),
+                          ' ',
+                          h(
+                            'button',
+                            { className: 'ftx-btn', style: { background: 'var(--ab-err,#cf222e)', color: 'var(--ab-bg,#fff)', borderColor: 'var(--ab-err,#cf222e)' }, onClick: delBook, disabled: busy === 'bookdel' },
+                            busy === 'bookdel' ? '删着……' : '真删',
+                          ),
+                        )
+                      : h('button', { className: 'ftx-btn', onClick: () => setBookConfirmDel(true) }, '删这页打法')
+                    : null,
+                  h('span', { className: 'ftx-muted' }, `已加载的打法：${bookLoadedKey || '无'}`),
+                ),
+              ),
             )
           : null,
 
@@ -774,6 +889,41 @@ return function Panel({ toast }) {
               'section',
               { className: 'ftx-view' },
               h('div', { className: 'ftx-crumb' }, '判错了就点「放回」，它会被标成「好」，下次蒸馏重新算进真人里。'),
+              h(
+                'div',
+                { className: 'ftx-box' },
+                h('h4', null, '发前拦截'),
+                guard
+                  ? h(
+                      'div',
+                      null,
+                      h(
+                        'div',
+                        { className: 'ftx-muted', style: { marginBottom: 7 } },
+                        `现在是「${(guard.modes || []).find((m) => m.value === guard.mode)?.label || guard.mode}」；今天记了 ${guard.today?.rows || 0} 条命中` +
+                          (guard.today?.blocked ? `，拦下 ${guard.today.blocked} 条` : '') +
+                          '。模式在模块设置里改；只动「删了不破句」的那一小撮，删空时 scrub 退回原文、block 整条拦下。',
+                      ),
+                      (guard.rows || []).length
+                        ? guard.rows.map((x, i) => {
+                            const label = (x.hits || []).map((v) => `${v.label}×${v.count}`).join(' ')
+                            const probs = (x.problems || []).slice(0, 2).join('；')
+                            const when = String(x.at || '').slice(5, 16).replace('T', ' ')
+                            return h(
+                              'div',
+                              { key: i, className: 'ftx-fishrow' },
+                              h(
+                                'div',
+                                { className: 'ftx-t' },
+                                `${when} · ${x.mode}${x.blocked ? ' · 拦下' : ''}${label ? ' · ' + label : ''}${probs ? ' · ' + probs : ''}`,
+                                h('div', { className: 'ftx-r' }, x.before + (x.after && x.after !== x.before ? ` → ${x.after}` : '')),
+                              ),
+                            )
+                          })
+                        : h('div', { className: 'ftx-muted' }, '还没有命中记录。'),
+                    )
+                  : h('div', { className: 'ftx-muted' }, '读取中……'),
+              ),
               h(
                 'div',
                 { className: 'ftx-box' },
@@ -867,6 +1017,40 @@ return function Panel({ toast }) {
               ),
             )
           : null,
+      ),
+    ),
+
+    // ---- 底：使用说明 ----
+    h(
+      'div',
+      { className: 'ftx-help' },
+      h(
+        'div',
+        null,
+        h('b', null, '怎么用'),
+        h(
+          'ul',
+          null,
+          h('li', null, '左边挑语料包，中间按 1–5 打分：1 好 / 2 好笑 / 3 好鱼 / 4 是鱼 / 5 烂'),
+          h('li', null, 'Z 撤销，空格跳过，← → 翻上一条下一条'),
+          h('li', null, '每攒 20 条自己蒸馏一次；想马上重来，点左下「立即蒸馏」'),
+          h('li', null, '新语料去「喂料」一行一条贴；自动判鱼和发前拦截在「黑名单」；开关在「设置」'),
+        ),
+      ),
+      h(
+        'div',
+        null,
+        h('b', null, '她会用的工具（跟她说人话就行）'),
+        h(
+          'ul',
+          null,
+          h('li', null, '问「学了多少条」→ fishtalk_status 查数'),
+          h('li', null, '「这句像不像鱼」→ check 自查；想听口气 → pack 翻文风包'),
+          h('li', null, '「学点新的」→ learn 去 B 站抓；读到好弹幕 → feed 喂进来'),
+          h('li', null, '「压一页打法」→ deep，要烧模型，她会先问你；打法也能在「文风包」页直接写、存、删'),
+          h('li', null, '命令 /鱼塘 看统计；/清理语料 先列清单，回「确认」才真删'),
+          h('li', null, '「测试一句」不过拦截钩子，验拦截得在 QQ 里真回一条'),
+        ),
       ),
     ),
   )
