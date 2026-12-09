@@ -4,6 +4,7 @@
 //   2. fishtalk_status 工具 + 一条规则 + 命令（问条数、清理语料）
 //   3. 到日子自己学一轮 B 站、学完蒸馏、1 万条封顶（原鱼味 learn/trim）
 //   4. 面板 9 条接口（/ext/fishtalk/*），写操作全部 POST + 同源闸
+//   5. 发前拦截：可删的鱼八股片段删掉再发（默认只记账），记在 hits.jsonl
 
 import {
   OK_LABELS,
@@ -22,6 +23,10 @@ import { attachLearn } from './lib/learn.mjs'
 import { attachTools } from './lib/tools.mjs'
 import { buildPack, packPath, DEFAULT_MAX } from './lib/style.mjs'
 import { CAP as TRIM_CAP, applyTrim, corpusLock, report, scanCorpus } from './lib/trim.mjs'
+import { MODE_LABELS, MODES, appendHit, normalizeMode, readHits, riskyHits, scrub } from './lib/guard.mjs'
+
+// 一处定版本：api.version 与启动日志都读它，别再手打数字。
+const VERSION = '1.1.2'
 
 import { readFileSync, statSync, writeFileSync } from 'node:fs'
 
@@ -63,7 +68,7 @@ function logCheckStats(api, s) {
 export default {
   id: 'fishtalk',
   name: '鱼塘',
-  version: '1.0.0',
+  version: VERSION,
   api: 1,
   description:
     '鱼塘：语料库、文风包、批注面板、自己学新料，全在这一个模块里——每轮按文风包说话，问条数有 fishtalk_status。',
@@ -83,6 +88,7 @@ export default {
     inGroup: true,
     learnEnabled: true,
     learnEveryDays: 3,
+    guardMode: 'warn',
   },
   settings: [
     { key: 'inject', label: '每轮按文风包说话', type: 'switch', hint: '关掉就不再往上下文里塞文风包节选' },
@@ -111,6 +117,13 @@ export default {
       max: 30,
       step: 1,
       hint: '默认 3 天；每次轮一个分区，凌晨 2-6 点跑',
+    },
+    {
+      key: 'guardMode',
+      label: '发前拦截',
+      type: 'select',
+      options: MODES.map((v) => ({ value: v, label: MODE_LABELS[v] })),
+      hint: '四档与 guard.mjs 的 MODE_LABELS 同一份文案。只动「删了不破句」的那一小撮（动作括号、总结垫话、客服收尾）；删空时 scrub 退回原文、block 整条拦下。命中记在面板「黑名单」页',
     },
   ],
 
@@ -207,14 +220,33 @@ export default {
       }
       try {
         const said = String(text || '')
+        const mode = normalizeMode(cfg().guardMode)
+        let out = said
+        let hits = []
+        let emptied = false
+        if (mode !== 'off') {
+          const s = scrub(said)
+          hits = s.hits.concat(riskyHits(said))
+          if (s.changed) {
+            if (s.emptied) {
+              // 整句都是八股：scrub 退回原文（宁可留一句八股，也不发空消息），block 判空拦下。
+              emptied = true
+              if (mode === 'block') out = ''
+            } else if (mode === 'scrub' || mode === 'block') {
+              // block 也先删可删片段再判 —— 动作括号这种删得掉的，不该整条枪毙。
+              out = s.text
+            }
+          }
+        }
         // 8 字以内（「好呀」「嗯嗯」「哈哈」）重复是自然的，不跟自己历史比；
         // 长的才真查重，否则句句判「跟你以前说过的话太像」。通过时 check 内部会 addSaid。
-        const ignoreHistory = [...said].length < 8
-        const r = ft().check.run(said, { keep: true, ignoreHistory })
+        // keep 恒为 true：block 档下没被拦的话照样发得出去，就该进底本；被拦的 problems 非空，check 自己不会记。
+        const ignoreHistory = [...out].length < 8
+        const r = ft().check.run(out, { keep: true, ignoreHistory })
         checkStats.checked += 1
         if (r.problems.length) {
           checkStats.flagged += 1
-          api.log.info(`发前自查：${r.problems.slice(0, 2).join('；')}｜原文：${said.slice(0, 40)}`)
+          api.log.info(`发前自查：${r.problems.slice(0, 2).join('；')}｜原文：${out.slice(0, 40)}`)
         } else {
           checkStats.kept += 1
         }
@@ -222,13 +254,41 @@ export default {
           const key = String(n).slice(0, 18)
           checkStats.soft.set(key, (checkStats.soft.get(key) || 0) + 1)
         }
+        if (mode !== 'off' && (hits.length || r.problems.length)) {
+          const blocked = mode === 'block' && r.problems.length > 0
+          appendHit(api, {
+            at: new Date().toISOString(),
+            day: today,
+            chatId: String(chatId || ''),
+            mode,
+            hits,
+            problems: r.problems.slice(0, 5),
+            emptied,
+            blocked,
+            before: said.slice(0, 200),
+            after: out.slice(0, 200),
+          })
+          if (hits.length) {
+            const cut = out !== said ? '｜已删' : ''
+            api.log.info(
+              `发前拦截[${mode}]：${hits.map((x) => `${x.label}×${x.count}`).join(' ')}${cut}${emptied ? (mode === 'block' ? '｜删空，整条拦下' : '｜删空回退') : ''}`,
+            )
+          }
+          if (blocked) {
+            api.log.info(`发前拦截[block]：整条不发｜原文：${said.slice(0, 40)}`)
+            return null
+          }
+        }
+        // 改写了就返回新文本（Aurabot 的 reply 钩子：字符串=改写，null=不发）。
+        if ((mode === 'scrub' || mode === 'block') && out !== said) return out
       } catch (error) {
         api.log.warn(`发前自查出错（不影响发送）：${error?.message || error}`)
       }
       return undefined
     })
     api.onDispose(() => logCheckStats(api, checkStats))
-    api.log.info('发前自查已挂上：只记不改；通过的记进 said.jsonl，命中写日志，跨天写汇总')
+    const mode0 = normalizeMode(cfg().guardMode)
+    api.log.info(`发前自查与拦截已挂上：模式 ${mode0}（${MODE_LABELS[mode0]}）；命中写 hits.jsonl 与日志，跨天写汇总`)
 
     // ---------- 自己学新料（原鱼味 learn.mjs） ----------
     const learner = attachLearn(api, cfg)
@@ -360,6 +420,25 @@ export default {
       return { ok: true, rules: blacklistRules() }
     })
 
+    api.route('/guard', (req) => {
+      const guard = crossGuard(req)
+      if (guard) return guard
+      const q = api.core.http.query(req)
+      const n = Math.min(200, Math.max(1, Number(q?.limit) || 60))
+      // 当天统计要按全量算：先按 n 截再数，会把窗口外的命中漏掉（写 35 条只报 30 条）。
+      const all = readHits(0)
+      const rows = all.slice(0, n)
+      const today = dayKey()
+      const todays = all.filter((x) => x.day === today)
+      return {
+        ok: true,
+        mode: normalizeMode(cfg().guardMode),
+        modes: Object.entries(MODE_LABELS).map(([value, label]) => ({ value, label })),
+        today: { rows: todays.length, blocked: todays.filter((x) => x.blocked).length },
+        rows,
+      }
+    })
+
     api.route('/pack', (req) => {
       const guard = crossGuard(req)
       if (guard) return guard
@@ -465,7 +544,7 @@ export default {
 
     const nextAt = new Date(learner.nextDueAt()).toLocaleString('zh-CN', { hour12: false })
     api.log.info(
-      `鱼塘就绪 1.0.0（${statusText().split('\n')[0]}；${
+      `鱼塘就绪 ${VERSION}（${statusText().split('\n')[0]}；${
         injecting()
           ? `按文风包说话，开场 ${OPEN_MAX} 字、之后每轮 ${DAILY_MAX} 字`
           : '文风注入关着'

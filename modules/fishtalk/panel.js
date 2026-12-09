@@ -143,6 +143,12 @@ const CSS = `
 .ftx-field{background:var(--card);border:1px solid var(--rule);border-radius:10px;padding:6px 10px;outline:none}
 .ftx-crumb{color:var(--sub);font-size:12.5px;margin-bottom:10px}
 
+.ftx-help{border-top:1px solid var(--rule);background:var(--panel);padding:9px 18px 10px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px 24px;color:var(--sub);font-size:12.5px;line-height:1.55}
+.ftx-help b{color:var(--ink);font-weight:600;font-size:12px}
+.ftx-help ul{margin:3px 0 0;padding-left:16px}
+.ftx-help li{margin:1px 0}
+.ftx-help li b{font-weight:600;color:var(--ink)}
+
 @media (max-width:1200px){
   .ftx-shell{grid-template-columns:220px minmax(0,1fr)}
   .ftx-grid{grid-template-columns:1fr}
@@ -152,6 +158,7 @@ const CSS = `
   .ftx-shell{grid-template-columns:1fr}
   .ftx-aside{border-right:0;border-bottom:1px solid var(--rule);max-height:230px}
   .ftx-choices{grid-template-columns:repeat(2,1fr)}
+  .ftx-help{grid-template-columns:1fr;max-height:170px;overflow:auto}
 }
 `
 
@@ -205,6 +212,7 @@ return function Panel({ toast }) {
   const [undone, setUndone] = useState([])
   const [rules, setRules] = useState(null)
   const [autofish, setAutofish] = useState(null)
+  const [guard, setGuard] = useState(null)
   const [packInfo, setPackInfo] = useState(null)
   const [feed, setFeed] = useState('')
   const [feedScene, setFeedScene] = useState('')
@@ -322,9 +330,14 @@ return function Panel({ toast }) {
 
   const loadBlack = async () => {
     try {
-      const [r1, r2] = await Promise.all([call('/blacklist'), call('/items?filter=autofish&limit=200')])
+      const [r1, r2, r3] = await Promise.all([
+        call('/blacklist'),
+        call('/items?filter=autofish&limit=200'),
+        call('/guard?limit=30'),
+      ])
       setRules(r1.rules || [])
       setAutofish(r2.items || [])
+      setGuard(r3)
     } catch (e) {
       toast('读黑名单失败：' + e.message)
     }
@@ -777,6 +790,41 @@ return function Panel({ toast }) {
               h(
                 'div',
                 { className: 'ftx-box' },
+                h('h4', null, '发前拦截'),
+                guard
+                  ? h(
+                      'div',
+                      null,
+                      h(
+                        'div',
+                        { className: 'ftx-muted', style: { marginBottom: 7 } },
+                        `现在是「${(guard.modes || []).find((m) => m.value === guard.mode)?.label || guard.mode}」；今天记了 ${guard.today?.rows || 0} 条命中` +
+                          (guard.today?.blocked ? `，拦下 ${guard.today.blocked} 条` : '') +
+                          '。模式在模块设置里改；只动「删了不破句」的那一小撮，删空时 scrub 退回原文、block 整条拦下。',
+                      ),
+                      (guard.rows || []).length
+                        ? guard.rows.map((x, i) => {
+                            const label = (x.hits || []).map((v) => `${v.label}×${v.count}`).join(' ')
+                            const probs = (x.problems || []).slice(0, 2).join('；')
+                            const when = String(x.at || '').slice(5, 16).replace('T', ' ')
+                            return h(
+                              'div',
+                              { key: i, className: 'ftx-fishrow' },
+                              h(
+                                'div',
+                                { className: 'ftx-t' },
+                                `${when} · ${x.mode}${x.blocked ? ' · 拦下' : ''}${label ? ' · ' + label : ''}${probs ? ' · ' + probs : ''}`,
+                                h('div', { className: 'ftx-r' }, x.before + (x.after && x.after !== x.before ? ` → ${x.after}` : '')),
+                              ),
+                            )
+                          })
+                        : h('div', { className: 'ftx-muted' }, '还没有命中记录。'),
+                    )
+                  : h('div', { className: 'ftx-muted' }, '读取中……'),
+              ),
+              h(
+                'div',
+                { className: 'ftx-box' },
                 h('h4', null, '被自动判成鱼的（可以放回）'),
                 (autofish || []).length
                   ? autofish.map((x) =>
@@ -867,6 +915,40 @@ return function Panel({ toast }) {
               ),
             )
           : null,
+      ),
+    ),
+
+    // ---- 底：使用说明 ----
+    h(
+      'div',
+      { className: 'ftx-help' },
+      h(
+        'div',
+        null,
+        h('b', null, '怎么用'),
+        h(
+          'ul',
+          null,
+          h('li', null, '左边挑语料包，中间按 1–5 打分：1 好 / 2 好笑 / 3 好鱼 / 4 是鱼 / 5 烂'),
+          h('li', null, 'Z 撤销，空格跳过，← → 翻上一条下一条'),
+          h('li', null, '每攒 20 条自己蒸馏一次；想马上重来，点左下「立即蒸馏」'),
+          h('li', null, '新语料去「喂料」一行一条贴；自动判鱼和发前拦截在「黑名单」；开关在「设置」'),
+        ),
+      ),
+      h(
+        'div',
+        null,
+        h('b', null, '她会用的工具（跟她说人话就行）'),
+        h(
+          'ul',
+          null,
+          h('li', null, '问「学了多少条」→ fishtalk_status 查数'),
+          h('li', null, '「这句像不像鱼」→ check 自查；想听口气 → pack 翻文风包'),
+          h('li', null, '「学点新的」→ learn 去 B 站抓；读到好弹幕 → feed 喂进来'),
+          h('li', null, '「压一页打法」→ deep，要烧模型，她会先问你'),
+          h('li', null, '命令 /鱼塘 看统计；/清理语料 先列清单，回「确认」才真删'),
+          h('li', null, '「测试一句」不过拦截钩子，验拦截得在 QQ 里真回一条'),
+        ),
       ),
     ),
   )
