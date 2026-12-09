@@ -1,0 +1,15 @@
+{
+  "id": "session-rotation",
+  "name": "会话换新",
+  "version": "0.1.0",
+  "description": "每天低峰窗口检查点名的聊天：会话太老或上下文太大就换新（只删会话映射，不碰记忆、不发消息）。",
+  "category": "social",
+  "navGroup": "system",
+  "tags": ["会话", "换新", "上下文", "自动"],
+  "author": "ansellchen-boop",
+  "license": "MIT",
+  "api": 1,
+  "minPluginVersion": "1.3.2",
+  "requires": [],
+  "capabilities": ["filesystem", "network", "plugin-config", "plugin-internals"]
+}

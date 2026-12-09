@@ -1,0 +1,14 @@
+{
+  "name": "aurabot-session-rotation",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Aurabot 的会话定时换新：低峰窗口按年龄/上下文换新点名的聊天",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.2"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\""
+  }
+}
