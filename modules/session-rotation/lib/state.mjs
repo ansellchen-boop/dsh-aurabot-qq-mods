@@ -14,6 +14,7 @@ export function emptyState() {
     v: 1,
     lastTickAt: 0,
     lastRotateAt: 0,
+    lastBusyAt: 0,
     stats: { rotated: 0, skipped: 0, failed: 0 },
     lastActivityAt: {},
     chats: {},
@@ -30,6 +31,7 @@ export function normalizeState(raw) {
     v: 1,
     lastTickAt: Number(raw.lastTickAt) || 0,
     lastRotateAt: Number(raw.lastRotateAt) || 0,
+    lastBusyAt: Number(raw.lastBusyAt) || 0,
     stats: {
       rotated: Number(stats.rotated) || 0,
       skipped: Number(stats.skipped) || 0,

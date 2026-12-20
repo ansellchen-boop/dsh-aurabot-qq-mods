@@ -6,7 +6,7 @@
 const TTL_MS = 60_000
 const TIMEOUT_MS = 4_000
 
-/** 从 bili 的返回里建 Map<id, {contextTokens, requests, live}>；子回合 |sub: 条目自然也在，查不到父 id 就行。 */
+/** 从 bili 的返回里建 Map<id, {contextTokens, requests, live, lastSeenAt}>；子回合 |sub: 条目自然也在，查不到父 id 就行。 */
 export function indexSessions(payload) {
   const map = new Map()
   let list = []
@@ -19,10 +19,12 @@ export function indexSessions(payload) {
     if (!id) continue
     const ctx = Number(row.contextTokens)
     const req = Number(row.requests)
+    const seen = Date.parse(row.lastSeen)
     map.set(id, {
       contextTokens: Number.isFinite(ctx) ? ctx : null,
       requests: Number.isFinite(req) ? req : null,
       live: row.live === true,
+      lastSeenAt: Number.isFinite(seen) ? seen : null,
     })
   }
   return map

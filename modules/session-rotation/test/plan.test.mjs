@@ -9,6 +9,7 @@ import {
   dateKey,
   decide,
   due,
+  kindOf,
   parseTargets,
   shortId,
   windowOf,
@@ -36,13 +37,66 @@ test('parseTargets：留空 = 不换任何聊天，无错', () => {
   assert.deepEqual(parseTargets('  \n # 只有注释\n'), { targets: [], error: '' })
 })
 
-test('parseTargets：裸数字 / system:* / 通配 / 空格 / 太短 → 整份判错、返回空', () => {
-  for (const bad of ['123456789', 'system:demo', 'group:*', 'private: 10001', 'group:12', '群:123456']) {
+test('parseTargets：裸数字 / 通配 / 空格 / 太短 → 整份判错、返回空', () => {
+  for (const bad of ['123456789', 'group:*', 'private: 10001', 'group:12', '群:123456']) {
     const r = parseTargets(`private:10001\n${bad}`)
     assert.ok(r.error, `应当报错：${bad}`)
     assert.deepEqual(r.targets, [], `报错时不能返回任何目标：${bad}`)
     assert.match(r.error, /第 2 行/)
   }
+})
+
+// ---------- parseTargets / kindOf：system:*（P-1…P-5） ----------
+
+test('P-1：system 精确名 + 带 scope 合法，与 QQ 行同份保序', () => {
+  const r = parseTargets('private:10001\nsystem:demo\nsystem:bili-groupshare:understand')
+  assert.equal(r.error, '')
+  assert.deepEqual(r.targets, ['private:10001', 'system:demo', 'system:bili-groupshare:understand'])
+})
+
+test('P-2：kindOf 三种形态，认不出来给空串', () => {
+  assert.equal(kindOf('private:10001'), 'private')
+  assert.equal(kindOf('group:20002'), 'group')
+  assert.equal(kindOf('system:demo'), 'system')
+  assert.equal(kindOf('system:a:b'), 'system')
+  assert.equal(kindOf('x'), '')
+})
+
+test('P-3：system 通配 / 畸形 / 超长逐个 → 整份判错、返回空，错误带行号', () => {
+  const bads = [
+    'system:*',
+    'system:bili-*',
+    'system:bili-groupshare:*',
+    'system:',
+    'system::x',
+    'system:foo:',
+    'system:foo::bar',
+    'system:fo.o',
+    'system:foo bar',
+    'system:后台',
+    'system:bili?',
+    'SYSTEM:bili',
+    `system:${'a'.repeat(200)}`,
+  ]
+  for (const bad of bads) {
+    const r = parseTargets(`private:10001\n${bad}`)
+    assert.ok(r.error, `应当报错：${bad}`)
+    assert.deepEqual(r.targets, [], `报错时不能返回任何目标：${bad}`)
+    assert.match(r.error, /第 2 行/)
+  }
+})
+
+test('P-4：保留名单 system:ext-subagent-parent 硬拒，文案说清父会话', () => {
+  const r = parseTargets('system:ext-subagent-parent')
+  assert.ok(r.error)
+  assert.match(r.error, /父会话/)
+  assert.deepEqual(r.targets, [])
+})
+
+test('P-5：合法行 + 一行非法 → 合法行也不返回（整份判错没被改掉）', () => {
+  const r = parseTargets('private:10001\nsystem:demo\nsystem:bili-groupshare:understand\nsystem:*')
+  assert.ok(r.error)
+  assert.deepEqual(r.targets, [])
 })
 
 // ---------- windowOf ----------
@@ -254,6 +308,98 @@ test('decide：11 到期原因 age / ctx / req / force', () => {
 test('decide：force 跳不过 fresh（刚换过的不连换）', () => {
   const c = caseOf({ entry: { sessionId: SID, createdAt: T(2026, 12, 10, 4, 0) }, force: true })
   assert.equal(decide(c).why, 'fresh')
+})
+
+// ---------- decide：system: 的忙与安静（P-6…P-16） ----------
+
+function sysCase(over = {}) {
+  const now = T(2026, 12, 10, 3, 5)
+  return {
+    ...caseOf(),
+    kind: 'system',
+    lastActivityAt: null,
+    hubBusy: false,
+    lastSeenAt: now - 30 * 60000,
+    idleSince: 0,
+    ...over,
+  }
+}
+
+test('P-6：system lastActivityAt=null、lastSeen 30 分钟前、hubBusy=false → rotate（reason=age）', () => {
+  const d = decide(sysCase())
+  assert.equal(d.action, 'rotate')
+  assert.equal(d.reason, 'age')
+  assert.equal(d.whyDetail, 'seen')
+})
+
+test('P-7：system lastSeen 3 分钟前 → not-quiet / seen-recent', () => {
+  const now = T(2026, 12, 10, 3, 5)
+  const d = decide(sysCase({ lastSeenAt: now - 3 * 60000 }))
+  assert.equal(d.why, 'not-quiet')
+  assert.equal(d.whyDetail, 'seen-recent')
+})
+
+test('P-8：system 没 lastSeen、idleSince=0 → not-quiet / no-evidence（null 不放行）', () => {
+  const d = decide(sysCase({ lastSeenAt: null, idleSince: 0 }))
+  assert.equal(d.why, 'not-quiet')
+  assert.equal(d.whyDetail, 'no-evidence')
+})
+
+test('P-9：system 没 lastSeen、idleSince 30 分钟前 → rotate（降级证据 idle）', () => {
+  const now = T(2026, 12, 10, 3, 5)
+  const d = decide(sysCase({ lastSeenAt: null, idleSince: now - 30 * 60000 }))
+  assert.equal(d.action, 'rotate')
+  assert.equal(d.whyDetail, 'idle')
+})
+
+test('P-10：system 没 lastSeen、idleSince 3 分钟前 → not-quiet / idle-recent', () => {
+  const now = T(2026, 12, 10, 3, 5)
+  const d = decide(sysCase({ lastSeenAt: null, idleSince: now - 3 * 60000 }))
+  assert.equal(d.why, 'not-quiet')
+  assert.equal(d.whyDetail, 'idle-recent')
+})
+
+test('P-11：安静下限 5 分钟：quietMinutes=1 时 3 分钟前不换、6 分钟前换', () => {
+  const now = T(2026, 12, 10, 3, 5)
+  const s = settings({ quietMinutes: 1 })
+  const r3 = decide(sysCase({ settings: s, lastSeenAt: now - 3 * 60000 }))
+  assert.equal(r3.why, 'not-quiet')
+  const r6 = decide(sysCase({ settings: s, lastSeenAt: now - 6 * 60000 }))
+  assert.equal(r6.action, 'rotate')
+})
+
+test('P-12：system hubBusy=true → busy；force 也跳不过', () => {
+  assert.equal(decide(sysCase({ hubBusy: true })).why, 'busy')
+  assert.equal(decide(sysCase({ hubBusy: true, force: true })).why, 'busy')
+})
+
+test('P-13：system hubBusy=null（拿不到）→ busy-unknown', () => {
+  assert.equal(decide(sysCase({ hubBusy: null })).why, 'busy-unknown')
+})
+
+test('P-14：演练先于忙（和 QQ 目标一致）', () => {
+  const d = decide(sysCase({ hubBusy: true, cfg: { dryRun: true } }))
+  assert.equal(d.action, 'dry')
+  assert.equal(d.why, 'plugin-dry-run')
+  const live = decide(sysCase({ hubBusy: true }))
+  assert.equal(live.action, 'skip')
+  assert.equal(live.why, 'busy')
+})
+
+test('P-15：回归 QQ 目标 running 仍是 busy、lastActivityAt=null 仍是 not-quiet、gateLimited 下限 30 不变', () => {
+  assert.equal(decide(caseOf({ running: true })).why, 'busy')
+  assert.equal(decide(caseOf({ lastActivityAt: null })).why, 'not-quiet')
+  const now = T(2026, 12, 10, 3, 5)
+  assert.equal(decide(caseOf({ lastActivityAt: now - 15 * 60000, gateLimited: true })).why, 'not-quiet')
+  assert.equal(decide(caseOf({ lastActivityAt: now - 31 * 60000, gateLimited: true })).action, 'rotate')
+})
+
+test('P-16：回归 due 对 metrics=null 的 system 会话 ctx/req 不参与，年龄线照常', () => {
+  const now = T(2026, 12, 10, 3, 5)
+  const r = due({ createdAt: now - 9 * DAY }, null, settings(), now)
+  assert.equal(r.ctx, false)
+  assert.equal(r.req, false)
+  assert.equal(r.age, true)
 })
 
 // ---------- backupName ----------

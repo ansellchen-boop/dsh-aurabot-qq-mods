@@ -75,6 +75,13 @@ test('normalizeState：缺字段补默认、类型不对换掉', () => {
   assert.equal(normalizeState(null).v, 1)
 })
 
+test('S-1：normalizeState 保留 lastBusyAt（数字原样），缺省为 0，非数字归 0', () => {
+  assert.equal(normalizeState({ lastBusyAt: 12345 }).lastBusyAt, 12345)
+  assert.equal(normalizeState({}).lastBusyAt, 0)
+  assert.equal(normalizeState({ lastBusyAt: 'x' }).lastBusyAt, 0)
+  assert.equal(emptyState().lastBusyAt, 0)
+})
+
 test('appendHistory：最新在最前，留最近 200 条', () => {
   const s = emptyState()
   for (let i = 0; i < 205; i += 1) appendHistory(s, { at: i })

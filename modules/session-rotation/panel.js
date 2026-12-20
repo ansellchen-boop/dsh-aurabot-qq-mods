@@ -48,6 +48,20 @@ const CSS = `
 .srx-tag.skip{color:var(--faint)}
 .srx-tag.dry{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 40%,transparent);background:color-mix(in srgb,var(--warn) 9%,transparent)}
 .srx-empty{padding:26px 16px;text-align:center;color:var(--sub);font-size:13.5px;line-height:1.9}
+.srx-pick{margin-bottom:14px;border:1px solid var(--rule);border-radius:12px;background:var(--card);overflow:hidden}
+.srx-pick-h{display:flex;align-items:baseline;gap:10px;padding:9px 12px;font-size:13px;font-weight:600;background:var(--panel);border-bottom:1px solid var(--rule);flex-wrap:wrap}
+.srx-pick-h .srx-note{font-weight:400}
+.srx-pick-body{padding:6px 12px 10px}
+.srx-pick-group{margin-top:8px}
+.srx-pick-group:first-child{margin-top:2px}
+.srx-pick-title{font-size:12px;color:var(--sub);letter-spacing:.06em;margin-bottom:4px}
+.srx-checks{display:flex;flex-direction:column;gap:2px}
+.srx-check{display:flex;align-items:center;gap:8px;padding:4px 6px;border-radius:8px;cursor:pointer;font-size:13px}
+.srx-check:hover{background:var(--hover)}
+.srx-check.on{background:var(--sel)}
+.srx-check input{accent-color:var(--sea);width:15px;height:15px;margin:0;cursor:pointer}
+.srx-check .srx-title{max-width:260px}
+.srx-check .srx-mono{margin-left:auto;font-size:12px}
 .srx-hist{margin-top:14px;border:1px solid var(--rule);border-radius:12px;background:var(--card);overflow:hidden}
 .srx-hist h3{margin:0;padding:9px 12px;font-size:12.5px;letter-spacing:.08em;color:var(--sub);background:var(--panel);border-bottom:1px solid var(--rule);font-weight:600}
 .srx-hist ul{list-style:none;margin:0;padding:6px 12px 10px;max-height:220px;overflow:auto}
@@ -84,6 +98,30 @@ function actionLabel(x) {
   return `不换：${x.why}`
 }
 
+function kindLabel(kind) {
+  if (kind === 'system') return '后台'
+  if (kind === 'group') return '群'
+  if (kind === 'private') return '私聊'
+  return ''
+}
+
+function judgeText(t) {
+  const j = t.judge || {}
+  if (j.action === 'rotate') return '会换'
+  const why = j.why || ''
+  if (t.kind === 'system' || String(t.chatId || '').startsWith('system:')) {
+    const mins = t.gate?.minutesSinceSeen
+    if (why === 'not-quiet') {
+      if (j.whyDetail === 'seen-recent') return mins === null || mins === undefined ? '刚跑过' : `刚跑过（${mins} 分钟前）`
+      if (j.whyDetail === 'idle-recent') return '全局刚忙过'
+      if (j.whyDetail === 'no-evidence') return '没有活动证据'
+    }
+    if (why === 'busy') return '全局忙'
+    if (why === 'busy-unknown') return '拿不到忙信号'
+  }
+  return j.label || why || '—'
+}
+
 function summarize(r) {
   if (!r) return '没结果'
   if (r.message && !(r.results || []).length) return r.message
@@ -92,7 +130,35 @@ function summarize(r) {
   return list.map((x) => `${x.chatId}：${actionLabel(x)}`).join('；')
 }
 
-return function Panel({ toast }) {
+function parseTargetLines(text) {
+  const list = []
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#')) continue
+    if (!list.includes(line)) list.push(line)
+  }
+  return list
+}
+
+function toggleTargetText(prevText, chatId, checked) {
+  const kept = []
+  let found = false
+  for (const raw of String(prevText || '').split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line) continue
+    if (line.startsWith('#')) { kept.push(line); continue }
+    if (line === chatId) {
+      found = true
+      if (checked) kept.push(line)
+      continue
+    }
+    kept.push(line)
+  }
+  if (checked && !found) kept.push(chatId)
+  return kept.join('\n')
+}
+
+return function Panel({ settings, draftSettings, setSettings, save, toast }) {
   const [st, setSt] = useState(null)
   const [busy, setBusy] = useState('')
   const [err, setErr] = useState('')
@@ -132,6 +198,86 @@ return function Panel({ toast }) {
   const stats = st?.stats || {}
   const win = st?.window || {}
   const bili = st?.bili || {}
+  const systemSessions = st?.systemSessions || []
+  const masterOn = st?.masterOn !== false
+  const chatOptions = st?.chatOptions || []
+  const targetText = String(
+    (draftSettings && typeof draftSettings.targets === 'string' ? draftSettings.targets : settings?.targets) || '',
+  )
+  const selectedTargets = parseTargetLines(targetText)
+  const selectedSet = new Set(selectedTargets)
+
+  function setTargets(text) {
+    if (typeof setSettings === 'function') setSettings({ targets: text })
+    else if (typeof save === 'function') save({ targets: text })
+  }
+
+  function toggleChat(chatId, checked) {
+    setTargets(toggleTargetText(targetText, chatId, checked))
+  }
+
+  function renderPicker() {
+    if (!chatOptions.length) return null
+    const groups = [
+      { kind: 'private', label: '私聊' },
+      { kind: 'group', label: '群聊' },
+      { kind: 'system', label: '后台会话' },
+    ]
+    return h(
+      'div',
+      { className: 'srx-pick' },
+      h(
+        'div',
+        { className: 'srx-pick-h' },
+        '要换新的聊天',
+        h('span', { className: 'srx-note' }, `已选 ${selectedTargets.length} 个 · 勾完点底部的「保存设置」`),
+      ),
+      h(
+        'div',
+        { className: 'srx-pick-body' },
+        groups.map((g) => {
+          const items = chatOptions.filter((c) => c.kind === g.kind)
+          if (!items.length) return null
+          return h(
+            'div',
+            { className: 'srx-pick-group', key: g.kind },
+            h('div', { className: 'srx-pick-title' }, `${g.label} · ${items.length}`),
+            h(
+              'div',
+              { className: 'srx-checks' },
+              items.map((c) =>
+                h(
+                  'label',
+                  { key: c.chatId, className: 'srx-check' + (selectedSet.has(c.chatId) ? ' on' : ''), title: c.chatId },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: selectedSet.has(c.chatId),
+                    onChange: (e) => toggleChat(c.chatId, e.target.checked),
+                  }),
+                  h('span', { className: 'srx-title' }, c.title || c.chatId),
+                  h('span', { className: 'srx-mono' }, c.chatId),
+                ),
+              ),
+            ),
+          )
+        }),
+      ),
+    )
+  }
+
+  async function toggleMaster() {
+    const next = !masterOn
+    setBusy('toggle')
+    try {
+      const r = await call('/toggle', { on: next })
+      toast(r?.message || (next ? '总开关已打开' : '总开关已关，停手'))
+      await load()
+    } catch (e) {
+      toast('失败：' + String(e.message || e))
+    } finally {
+      setBusy('')
+    }
+  }
 
   return h(
     'div',
@@ -142,11 +288,21 @@ return function Panel({ toast }) {
       'div',
       { className: 'srx-top' },
       h('h1', null, '会话换新'),
-      h('span', { className: 'srx-sub' }, '每天低峰窗口检查点名的聊天'),
+      h('span', { className: 'srx-sub' }, '每天低峰窗口检查点名的聊天或后台会话'),
       h(
         'div',
         { className: 'srx-pills' },
         h('span', { className: 'srx-pill ' + (st?.enabled ? 'ok' : 'bad') }, '模块 ', h('b', null, st?.enabled ? '运行中' : '已停')),
+        h(
+          'button',
+          {
+            className: 'srx-btn mini' + (masterOn ? '' : ' primary'),
+            disabled: !!busy,
+            onClick: toggleMaster,
+            title: masterOn ? '关了定时和手动都不换新，模块和面板还在' : '打开后恢复换新',
+          },
+          busy === 'toggle' ? '开关中……' : masterOn ? '停手' : '打开',
+        ),
         h('span', { className: 'srx-pill ' + (st?.dryRun ? 'warn' : 'ok') }, '演练 ', h('b', null, st?.dryRun ? '开' : '关')),
         h(
           'span',
@@ -165,6 +321,7 @@ return function Panel({ toast }) {
       err ? h('div', { className: 'srx-err' }, err) : null,
       st?.configError ? h('div', { className: 'srx-err' }, '配置有误，整份不执行：' + st.configError) : null,
       st?.debug ? h('div', { className: 'srx-err' }, '调试模式：定时任务不跑，/run 也会拒绝。') : null,
+      !masterOn ? h('div', { className: 'srx-err' }, '已停手：定时、手动、演练都不换新。点顶栏「打开」恢复。') : null,
 
       h(
         'div',
@@ -174,6 +331,8 @@ return function Panel({ toast }) {
         h('button', { className: 'srx-btn', disabled: !!busy, onClick: load }, '刷新'),
         h('span', { className: 'srx-note' }, `已换 ${stats.rotated || 0} · 跳过 ${stats.skipped || 0} · 失败 ${stats.failed || 0}`),
       ),
+
+      renderPicker(),
 
       targets.length
         ? h(
@@ -208,6 +367,7 @@ return function Panel({ toast }) {
                     h(
                       'td',
                       null,
+                      kindLabel(t.kind) ? h('span', { className: 'srx-tag', style: { marginRight: 6 } }, kindLabel(t.kind)) : null,
                       h('span', { className: 'srx-title', title: t.chatId }, t.title || t.chatId),
                       h('div', { className: 'srx-mono' }, t.chatId),
                     ),
@@ -226,9 +386,11 @@ return function Panel({ toast }) {
                             'srx-tag ' +
                             (t.judge?.action === 'rotate' ? 'rotate' : t.judge?.action === 'dry' ? 'dry' : 'skip'),
                         },
-                        t.judge?.action === 'rotate' ? '会换' : t.judge?.label || t.judge?.why || '—',
+                        t.judge?.action === 'rotate' ? '会换' : judgeText(t),
                       ),
                       t.gate?.running ? h('span', { className: 'srx-tag', style: { marginLeft: 6 } }, '回合中') : null,
+                      t.kind === 'system' && t.gate?.hubBusy === true ? h('span', { className: 'srx-tag', style: { marginLeft: 6 } }, '全局忙') : null,
+                      t.kind === 'system' && t.gate?.evidence ? h('span', { className: 'srx-tag', style: { marginLeft: 6 } }, `证据 ${t.gate.evidence}`) : null,
                       t.lastError ? h('div', { className: 'srx-mono', style: { color: 'var(--bad)' } }, t.lastError) : null,
                     ),
                     h(
@@ -252,10 +414,47 @@ return function Panel({ toast }) {
         : h(
             'div',
             { className: 'srx-empty' },
-            'targets 是空的，什么都不换。',
+            '还没勾选要换新的聊天，什么都不换。',
             h('br'),
-            '在下面「设置」里填 private:QQ号 或 group:群号，一行一个；留空就是一直不换。',
+            '在上面「要换新的聊天」里勾选私聊、群聊或后台会话；留空就是一直不换。',
           ),
+
+      systemSessions.length
+        ? h(
+            'div',
+            { className: 'srx-hist' },
+            h('h3', null, '现有后台会话'),
+            h(
+              'div',
+              { className: 'srx-wrap', style: { border: 0, borderRadius: 0 } },
+              h(
+                'table',
+                { className: 'srx-table' },
+                h(
+                  'thead',
+                  null,
+                  h('tr', null, h('th', null, '后台会话'), h('th', null, '标题'), h('th', null, '当前会话'), h('th', null, '已用'), h('th', null, '上下文'), h('th', null, '点名')),
+                ),
+                h(
+                  'tbody',
+                  null,
+                  systemSessions.map((s) =>
+                    h(
+                      'tr',
+                      { key: s.chatId, style: s.targeted ? null : { opacity: 0.55 } },
+                      h('td', { className: 'srx-mono' }, s.chatId),
+                      h('td', null, s.title || '—'),
+                      h('td', { className: 'srx-mono' }, s.shortId || '—'),
+                      h('td', null, s.ageDays === null ? '—' : `${s.ageDays} 天`),
+                      h('td', null, s.ctxTokens === null ? '—' : String(s.ctxTokens)),
+                      h('td', null, s.targeted ? '已点名' : '未点名'),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          )
+        : null,
 
       history.length
         ? h(
@@ -291,8 +490,9 @@ return function Panel({ toast }) {
             'ul',
             null,
             h('li', null, '每分钟看一次；只在窗口内、且该聊天安静够久才动手。'),
+            h('li', null, '后台会话只在全局空闲、且它自己 5 分钟没发过请求时换（判忙只认 hub.busy，看它在 bili 的最后一次请求）；不认通配，要逐条写全名。'),
             h('li', null, '会话年龄、上下文 token、请求数三条任一到期就换（后两条来自 bili）。'),
-            h('li', null, '换新 = 删这一个聊天的会话映射，下一条消息自动开新会话；不碰记忆、不发消息。'),
+            h('li', null, '换新 = 删这一个聊天的会话映射，下一条消息（后台会话是下次任务跑时）自动开新会话；不碰记忆、不发消息。'),
             h('li', null, '窗口开始后建的会话不换；刚换过的不连换。'),
           ),
         ),
@@ -306,7 +506,7 @@ return function Panel({ toast }) {
             h('li', null, '换新前的整表快照在模块数据目录 backups/ 下，留最近 50 份。'),
             h('li', null, '回滚按单个聊天：把该聊天旧 entry 写回 sessions.json，别整份覆盖。'),
             h('li', null, '旧会话留在 DSH 侧栏归档里，翻看不用回滚。'),
-            h('li', null, '设置项在下面的自动表单里；改完不用重载模块。'),
+            h('li', null, '「要换新的聊天」在面板里勾选，其它设置项在下面的自动表单里；改完点底部的「保存设置」，不用重载模块。'),
           ),
         ),
       ),

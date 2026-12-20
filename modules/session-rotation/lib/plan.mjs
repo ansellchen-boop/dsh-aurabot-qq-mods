@@ -6,11 +6,24 @@
 export const DEFAULT_START = '03:00'
 export const DEFAULT_END = '05:00'
 
-/** 目标只认这两种：private:QQ号 / group:群号。system:*、通配、裸数字一律拒绝。 */
-export const TARGET_RE = /^(private|group):\d{5,}$/
+/**
+ * 目标三种形态，整行精确匹配，不通配、不做前缀匹配：
+ * private:QQ号 / group:群号（不变）、system:<name>[:<scope>]（§3.1）。
+ */
+export const QQ_TARGET_RE = /^(private|group):\d{5,}$/
+/** 旧名保留：= QQ 两种形态。 */
+export const TARGET_RE = QQ_TARGET_RE
+/** system: 每段只认 [\w-]+、冒号只做分隔，整行 ≤ SYSTEM_TARGET_MAX。 */
+export const SYSTEM_TARGET_RE = /^system:[\w-]+(?::[\w-]+)*$/
+export const SYSTEM_TARGET_MAX = 128
+/** 保留名单：不走 runSystemTurn、句柄常驻闭包，永不换新（hub.js:4348-4361）。 */
+export const SYSTEM_RESERVED = new Set(['system:ext-subagent-parent'])
 
 /** gateLimited（拿不到 turnRunning）时安静期下限抬到 30 分钟。 */
 export const GATE_MIN_QUIET_MINUTES = 30
+
+/** system: 安静期下限 5 分钟（SYSTEM_STUCK_GRACE_MS=5min，hub.js:275）。 */
+export const SYSTEM_MIN_QUIET_MINUTES = 5
 
 const HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/
 const DAY_MS = 86400000
@@ -54,6 +67,21 @@ export function isoLocal(ts) {
   )
 }
 
+/** chatId 属于哪一种目标；认不出来给 ''。 */
+export function kindOf(chatId) {
+  const s = String(chatId ?? '')
+  if (QQ_TARGET_RE.test(s)) return s.startsWith('private:') ? 'private' : 'group'
+  if (SYSTEM_TARGET_RE.test(s) && s.length <= SYSTEM_TARGET_MAX) return 'system'
+  return ''
+}
+
+/** 一行 targets 合不合法（保留名单在这一步单独判错）。 */
+function targetKind(line) {
+  if (QQ_TARGET_RE.test(line)) return 'qq'
+  if (SYSTEM_TARGET_RE.test(line) && line.length <= SYSTEM_TARGET_MAX) return 'system'
+  return ''
+}
+
 /**
  * 解析 targets 多行文本。
  * 注释（# 起到行尾）、空行忽略；去重保序；任何一行不合法 → 整份配置判错、返回空列表。
@@ -69,8 +97,13 @@ export function parseTargets(text) {
     if (hash >= 0) line = line.slice(0, hash)
     line = line.trim()
     if (!line) continue
-    if (!TARGET_RE.test(line)) {
-      errors.push(`第 ${i + 1} 行「${line}」不是 private:QQ号 / group:群号`)
+    const kind = targetKind(line)
+    if (kind === 'system' && SYSTEM_RESERVED.has(line)) {
+      errors.push(`第 ${i + 1} 行「${line}」是子智能体的常驻父会话，换了 Hub 手里还攥着旧的，不能换`)
+      continue
+    }
+    if (!kind) {
+      errors.push(`第 ${i + 1} 行「${line}」不是 private:QQ号 / group:群号 / system:后台会话全名（不认通配）`)
       continue
     }
     if (!targets.includes(line)) targets.push(line)
@@ -164,8 +197,10 @@ export function due(entry, metrics, settings = {}, now = Date.now(), firstSeenAt
 }
 
 /**
- * 单个目标的判定（十一条，顺序不能换）。
- * 返回 action: 'rotate' | 'skip' | 'dry'。
+ * 单个目标的判定（§7.1 十一条，顺序不能换）。
+ * 返回 action: 'rotate' | 'skip' | 'dry'，附 whyDetail（system: 的细因，给面板/日志看）。
+ * kind 不传或传 '' = 按 QQ 规则走，老调用方不用改；
+ * kind='system' 时忙只认 hubBusy（true/false/null=拿不到）、安静只看 lastSeenAt / idleSince。
  */
 export function decide({
   entry = null,
@@ -183,6 +218,10 @@ export function decide({
   metrics = null,
   gateLimited = false,
   targeted = true,
+  kind = '',
+  hubBusy = null,
+  lastSeenAt = null,
+  idleSince = 0,
 } = {}) {
   const checks = due(entry, metrics, settings, now, record?.firstSeenAt)
   const base = {
@@ -191,7 +230,8 @@ export function decide({
     ctxTokens: checks.ctxTokens,
     requests: checks.requests,
   }
-  const skip = (why) => ({ action: 'skip', why, ...base })
+  const skip = (why, whyDetail = '') => ({ action: 'skip', why, whyDetail, ...base })
+  const isSystem = kind === 'system'
 
   // 1 不在 targets / 目标非法
   if (!targeted) return skip('bad-target')
@@ -213,19 +253,41 @@ export function decide({
   if (cfg.debug === true) return skip('debug')
   // 8 演练
   if (cfg.dryRun === true || settings.dryRun === true) {
-    return { action: 'dry', why: cfg.dryRun === true ? 'plugin-dry-run' : 'module-dry-run', ...base }
+    return { action: 'dry', why: cfg.dryRun === true ? 'plugin-dry-run' : 'module-dry-run', whyDetail: '', ...base }
   }
-  // 9 忙
-  if (running) return skip('busy')
-  // 10 安静期（gateLimited 下限 30 分钟）
+  // 9 忙（system 只认 hubBusy；null = 拿不到这个信号，一律不换）
+  if (isSystem) {
+    if (hubBusy === null || hubBusy === undefined) return skip('busy-unknown')
+    if (hubBusy) return skip('busy')
+  } else if (running) {
+    return skip('busy')
+  }
+  // 10 安静期
   let quiet = num(settings.quietMinutes)
   if (quiet === null) quiet = 10
+  if (isSystem) {
+    // 后台会话的 lastActivityAt 恒为 null：证据只认 bili 的 lastSeen，
+    // 降级看模块自己观测到的全局空闲（idleSince=0 = 从没采到过）。缺证据绝不放行。
+    const q = Math.max(quiet, SYSTEM_MIN_QUIET_MINUTES) * 60000
+    const seenAt = num(lastSeenAt)
+    if (seenAt !== null) {
+      if (now - seenAt < q) return skip('not-quiet', 'seen-recent')
+      const r0 = checks.age ? 'age' : checks.ctx ? 'ctx' : checks.req ? 'req' : 'force'
+      return { action: 'rotate', reason: r0, whyDetail: 'seen', ...base }
+    }
+    const idleAt = num(idleSince) ?? 0
+    if (idleAt > 0 && now - idleAt >= q) {
+      const r1 = checks.age ? 'age' : checks.ctx ? 'ctx' : checks.req ? 'req' : 'force'
+      return { action: 'rotate', reason: r1, whyDetail: 'idle', ...base }
+    }
+    return skip('not-quiet', idleAt > 0 ? 'idle-recent' : 'no-evidence')
+  }
   if (gateLimited) quiet = Math.max(quiet, GATE_MIN_QUIET_MINUTES)
   const lastAt = num(lastActivityAt)
   if (lastAt === null || now - lastAt < quiet * 60000) return skip('not-quiet')
   // 11 换
   const reason = checks.age ? 'age' : checks.ctx ? 'ctx' : checks.req ? 'req' : 'force'
-  return { action: 'rotate', reason, ...base }
+  return { action: 'rotate', reason, whyDetail: '', ...base }
 }
 
 /** 备份文件名：sessions.<人格id>.<YYYYMMDD-HHMMSS>[-n].json */
